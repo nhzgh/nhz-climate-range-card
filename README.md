@@ -2,7 +2,7 @@
 
 Home Assistant dashboard card distributed through a public GitHub repository. Install it as a HACS custom Dashboard repository; it is not listed in the HACS default catalog. The card contains no hostnames, tokens, or site credentials.
 
-Current feature version: **0.14.2**.
+Current feature version: **0.15.0**.
 
 ![Rolling precipitation comparison with monthly P10–P90 ranges, historical means, and local actuals](docs/precipitation-year.png)
 
@@ -38,6 +38,17 @@ graphs:
 `cumulative` uses the same cumulative curve for all non-today ranges, while `general` uses the normal variable chart. Snow can use either cumulative mode without a special variable name. For every cumulative mode, **Heute** deliberately displays a note: seven days are the smallest meaningful comparison window. The `rain` actual can combine a configured local gauge, ERA5, and archived ICON hour by hour. For all-phase `precipitation`, the integration replaces only the modelled liquid component with that gauge and retains the modelled solid-water equivalent. Incomplete coverage is marked, not silently interpreted as zero.
 
 `precipitation_view` remains a compatibility alias for existing dashboards, but new configurations should use `display_mode`.
+
+For `general` charts the reference and IST always use the same statistical
+object. The 7- and 30-day views show P10/P50/P90 of the historical distribution
+of local-calendar **daily means** against the corresponding complete Recorder
+daily mean. The 90- and 365-day views use rolling seven-local-day means and
+sample every seventh endpoint to avoid visually presenting overlapping windows
+as independent weekly values. A local window is omitted when an hourly Recorder
+bucket is absent or ambiguous; the card does not replace gaps with zero. The
+API-provided `local_start`/`local_end` boundaries make 23- and 25-hour DST days
+explicit. Additive and circular variables use their matching sum or circular-
+mean contracts instead.
 
 ## Dry-window card
 
@@ -75,11 +86,17 @@ documented fallback origin.
 Unavailable entities, missing window durations, and partial coverage have
 explicit human-readable states.
 
-For the day view, the card renders forecast precipitation as hourly bars and
-the locally observed/model-fallback history as a line. It keeps the newest
-forecast visible for elapsed hours so model quality can be inspected without
-freezing old runs. Six-hour probability labels mean the probability of at
-least 0.5 mm precipitation in the corresponding block.
+For the day view, each forecast precipitation value is rendered as its actual
+preceding interval `[valid_at − 1 h, valid_at)`, while the local Recorder rain
+observation remains keyed to its interval start. This keeps the IST/forecast
+hand-over aligned, includes the final hour ending at local midnight, and also
+works on 23- and 25-hour DST days. Labels and mouseovers use the site timezone.
+Elapsed forecast hours stay visible but muted so model quality can be checked;
+local rain is a stepped IST line with its own “IST bis” marker. “Jetzt” and
+“Tagesende” are separate markers. A blue band marks forecast intervals whose
+**model temperature** is at or below 0 °C; it is deliberately outside the
+millimetre scale. Six-hour probability labels mean the probability of at least
+0.5 mm precipitation in the corresponding block.
 
 When the profile entity exposes the additive `forecast_comparisons` attribute,
 an IFS 0–72-hour precipitation comparison is rendered in a separate compact

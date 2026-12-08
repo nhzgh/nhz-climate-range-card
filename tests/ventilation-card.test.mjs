@@ -20,6 +20,71 @@ vm.runInContext(source, context);
 const Card = registry["nhz-climate-ventilation-card"];
 const PrecipitationCard = registry["nhz-precipitation-chart"];
 const DryWindowCard = registry["nhz-climate-dry-window-card"];
+const RangeCard = registry["nhz-climate-range-card"];
+
+test("matches climate quantiles and IST to the same local aggregation", async () => {
+  const card = new RangeCard();
+  card._range = "30d";
+  card._actualSeriesCache = new Map();
+  const localStart = "2026-10-10T00:00:00+02:00";
+  const localEnd = "2026-10-11T00:00:00+02:00";
+  const firstHour = Date.parse(localStart);
+  const rows = Array.from({ length: 24 }, (_, index) => ({
+    start: firstHour + index * 3600000,
+    mean: index,
+  }));
+  card._hass = {
+    states: {
+      "sensor.profile": { attributes: {
+        daily_window_days: 1,
+        daily_window_semantics: "local_calendar_day",
+        daily_normal: [{
+          local_start: localStart, local_end: localEnd,
+          reference: { daily_mean: { p10: 5, median: 10, p90: 15 } },
+        }],
+      } },
+      "sensor.actual": { state: "23" },
+    },
+    callWS: async () => ({ "sensor.actual": rows }),
+  };
+  const graph = {
+    profile_entity: "sensor.profile", source_entity: "sensor.actual",
+    display_mode: "general",
+  };
+  const actual = await card._matchedActualSeries(graph);
+  assert.equal(actual.length, 1);
+  assert.equal(actual[0][0], Date.parse(localEnd));
+  assert.equal(actual[0][1], 11.5);
+  const series = card._dailySeries(graph, actual);
+  assert.match(series[0].data_generator, /reference\?\.daily_mean/);
+  assert.match(series[0].data_generator, /new Date\(p\.local_end\)/);
+  assert.match(series.at(-1).name, /IST Tagesmittel/);
+  assert.doesNotMatch(series.map(item => item.name).join(" "), /IST Minimum|IST Maximum/);
+  assert.equal(card._referenceAggregation({}, false, [{ reference: { daily_sum: {} } }]), "daily_sum");
+  assert.equal(card._referenceAggregation({}, true, [{ reference: { seven_day_sum: {} } }]), "seven_day_sum");
+});
+
+test("omits an IST climate window with ambiguous duplicate Recorder hours", async () => {
+  const card = new RangeCard();
+  card._range = "30d";
+  card._actualSeriesCache = new Map();
+  const start = Date.parse("2026-10-10T00:00:00+02:00");
+  const hourly = Array.from({ length: 24 }, (_, index) => ({ start: start + index * 3600000, mean: 20 }));
+  hourly.push({ start, mean: 21 });
+  card._hass = {
+    states: {
+      "sensor.profile": { attributes: {
+        daily_window_days: 1, daily_window_semantics: "local_calendar_day",
+        daily_normal: [{ local_start: "2026-10-10T00:00:00+02:00", local_end: "2026-10-11T00:00:00+02:00" }],
+      } },
+      "sensor.actual": { state: "20" },
+    },
+    callWS: async () => ({ "sensor.actual": hourly }),
+  };
+  assert.deepEqual(await card._matchedActualSeries({
+    profile_entity: "sensor.profile", source_entity: "sensor.actual", display_mode: "general",
+  }), []);
+});
 
 test("preserves horizontal planner positions without rebuilding for unrelated hass updates", () => {
   const card = new DryWindowCard();
@@ -191,6 +256,42 @@ test("keeps optional IFS comparison and planning data separate", () => {
   assert.match(panel, /6‑Stunden-Modellvergleich/);
   assert.match(panel, /comparison-bar/);
   assert.doesNotMatch(panel, /class="comparison"/);
+});
+
+test("renders precipitation as preceding local-hour intervals through local day end", () => {
+  const card = new PrecipitationCard();
+  const autumnStart = card._localTime("2026-10-25", "Europe/Berlin", 0);
+  const autumnEnd = card._localTime("2026-10-26", "Europe/Berlin", 0);
+  const springStart = card._localTime("2026-03-29", "Europe/Berlin", 0);
+  const springEnd = card._localTime("2026-03-30", "Europe/Berlin", 0);
+  assert.equal((autumnEnd - autumnStart) / 3600000, 25);
+  assert.equal((springEnd - springStart) / 3600000, 23);
+  const chart = card._todayForecastChart({ site_timezone: "Europe/Berlin" }, { attributes: {
+    site_timezone: "Europe/Berlin",
+    hourly_forecast: [
+      // 00:00Z is the end of the 01:00–02:00 CEST interval; it must not
+      // be shifted into the following hour when DST changes later today.
+      { datetime: "2026-10-25T00:00:00Z", precipitation: .3, temperature: -1 },
+      // This end-at-midnight value is still today's final local hour.
+      { datetime: "2026-10-25T23:00:00Z", precipitation: .5, temperature: 2 },
+    ],
+    local_hourly_actual: {
+      through_utc: "2026-10-25T11:00:00Z",
+      hourly: [{ start: "2026-10-24T22:00:00Z", value: .2 }],
+    },
+  } }, new Date("2026-10-25T12:30:00Z"));
+
+  assert.match(chart, /ICON 01:00–02:00 Europe\/Berlin: 0\.3 mm/);
+  assert.match(chart, /ICON 23:00–00:00 Europe\/Berlin: 0\.5 mm/);
+  assert.match(chart, /forecast-bar historical/);
+  assert.match(chart, /IST lokaler Regen 00:00–01:00 Europe\/Berlin: 0\.2 mm/);
+  assert.match(chart, /M [\d.]+ [\d.]+ H [\d.]+/);
+  assert.match(chart, /frost-bar/);
+  assert.match(chart, /Modelltemperatur am Stundenende 02:00 Europe\/Berlin: -1\.0 °C/);
+  assert.match(chart, /IST bis/);
+  assert.match(chart, /Jetzt/);
+  assert.match(chart, /Tagesende/);
+  assert.match(chart, /Tagesende 00:00 · Europe\/Berlin/);
 });
 
 test("renders compact climate values and projections", () => {

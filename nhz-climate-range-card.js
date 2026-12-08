@@ -140,61 +140,91 @@ class NhzPrecipitationChart extends HTMLElement {
     const attributes = profile.attributes || {};
     const regionalPoints = (attributes.hourly_forecast || []).filter(point => point.forecast_source === "hetzner_regional");
     const forecastPoints = regionalPoints.length ? regionalPoints : (attributes.hourly_forecast || []);
-    const points = forecastPoints.map(point => ({
-      time: this._time(point.datetime), value: this._number(point.precipitation),
-    })).filter(point => point.time != null && point.value != null);
+    // Precipitation is an accumulated *preceding* hour. `valid_at`/`datetime`
+    // is its end, so a 12:00 value belongs to [11:00, 12:00), not to the
+    // following hour. Local recorder values, on the other hand, are keyed by
+    // their interval start. Keeping the two contracts explicit prevents a
+    // one-hour offset at the hand-over from IST to forecast.
+    const points = forecastPoints.map(point => {
+      const end = this._time(point.valid_at || point.datetime || point.time);
+      const explicitStart = this._time(point.interval_start_utc || point.interval_start || point.start);
+      return {
+        start: explicitStart ?? (end == null ? null : end - 3600000), end,
+        value: this._number(point.precipitation), temperature: this._number(point.temperature),
+      };
+    }).filter(point => point.start != null && point.end != null && point.value != null && point.end > point.start);
     const comparisons = this._comparisonForecasts(attributes);
     if (comparisons.length && points.length) {
       const windows = [...new Map(comparisons.flatMap(item => item.points)
         .map(point => [`${point.time}:${point.end}`, { time: point.time, end: point.end }])).values()];
       const iconPoints = windows.map(window => {
-        const values = points.filter(point => point.time >= window.time && point.time < window.end);
+        const values = points.filter(point => point.start >= window.time && point.end <= window.end);
         return values.length ? { ...window, value: values.reduce((sum, point) => sum + point.value, 0) } : null;
       }).filter(Boolean);
       if (iconPoints.length) comparisons.unshift({ points: iconPoints, color: "#25C7F4", label: "ICON 6 h" });
     }
     const actualPayload = attributes.local_hourly_actual || {};
     const actual = (actualPayload.hourly || []).map(point => ({
-      time: this._time(point.start), value: this._number(point.value),
-    })).filter(point => point.time != null && point.value != null);
+      start: this._time(point.start), value: this._number(point.value),
+    })).filter(point => point.start != null && point.value != null).map(point => ({ ...point, end: point.start + 3600000 }));
     const timeZone = attributes.site_timezone || attributes.timezone || graph.site_timezone || "UTC";
     const start = this._localTime(this._localDateKey(now, timeZone), timeZone, 0);
     const end = this._localTime(this._shiftDate(this._localDateKey(now, timeZone), 1), timeZone, 0);
-    const width = 760, height = 300, left = 48, right = 18, top = 18, bottom = 38;
+    const startTime = start.getTime(), endTime = end.getTime();
+    const width = 760, height = 300, left = 48, right = 18, top = 30, bottom = 56;
     const innerWidth = width - left - right, innerHeight = height - top - bottom;
     // Keep the primary chart's scale exclusively on hourly ICON/IST values.
     // IFS values are six-hour interval sums and are rendered below on their
     // own scale; mixing them here would be dimensionally misleading.
     const max = Math.max(1, ...points.map(point => point.value), ...actual.map(point => point.value)) * 1.2;
-    const x = value => left + ((value - start.getTime()) / Math.max(1, end.getTime() - start.getTime())) * innerWidth;
+    const x = value => left + ((value - startTime) / Math.max(1, endTime - startTime)) * innerWidth;
     const y = value => top + innerHeight - (value / max) * innerHeight;
     const grid = [0, .25, .5, .75, 1].map(fraction => {
       const value = max * fraction;
       return `<line x1="${left}" y1="${y(value)}" x2="${width-right}" y2="${y(value)}" class="grid"/><text x="${width-right-3}" y="${y(value)-5}" text-anchor="end" class="axis">${value.toFixed(1)} mm</text>`;
     }).join("");
-    const barWidth = Math.max(3, innerWidth / 25);
-    const bars = points.filter(point => point.time >= start.getTime() && point.time < end.getTime()).map(point =>
-      `<rect x="${x(point.time) - barWidth / 2}" y="${y(point.value)}" width="${barWidth}" height="${Math.max(1, y(0) - y(point.value))}" class="forecast-bar"><title>${new Date(point.time).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"})}: ${point.value.toFixed(1)} mm</title></rect>`
+    const visible = interval => interval.end > startTime && interval.start < endTime;
+    const clipStart = interval => Math.max(startTime, interval.start);
+    const clipEnd = interval => Math.min(endTime, interval.end);
+    const localTime = value => new Intl.DateTimeFormat("de-DE", {
+      timeZone, hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+    }).format(value);
+    const intervalLabel = interval => `${localTime(interval.start)}–${localTime(interval.end)} ${timeZone}`;
+    const bars = points.filter(visible).map(point => {
+      const clippedStart = clipStart(point), clippedEnd = clipEnd(point);
+      const historical = point.end <= now.getTime() ? " historical" : "";
+      return `<rect x="${x(clippedStart)}" y="${y(point.value)}" width="${Math.max(1, x(clippedEnd) - x(clippedStart) - 1)}" height="${Math.max(1, y(0) - y(point.value))}" class="forecast-bar${historical}"><title>${this._escapeText(`ICON ${intervalLabel(point)}: ${point.value.toFixed(1)} mm${historical ? " · vergangene Prognosestunde" : ""}`)}</title></rect>`;
+    }).join("");
+    // Do not connect recorder gaps: each completed local-rain hour stays a
+    // separate, clearly stepped interval rather than an invented transition.
+    const actualSteps = actual.filter(visible).map(point =>
+      `<path d="M ${x(clipStart(point))} ${y(point.value)} H ${x(clipEnd(point))}" class="actual"><title>${this._escapeText(`IST lokaler Regen ${intervalLabel(point)}: ${point.value.toFixed(1)} mm`)}</title></path>`
     ).join("");
-    const actualPoints = actual.filter(point => point.time >= start.getTime() && point.time <= end.getTime());
-    const actualPath = this._path(actualPoints.map(point => [point.time, point.value]), x, y);
+    const frost = points.filter(point => visible(point) && point.temperature != null && point.temperature <= 0).map(point =>
+      `<rect x="${x(clipStart(point))}" y="${height - bottom + 8}" width="${Math.max(1, x(clipEnd(point)) - x(clipStart(point)) - 1)}" height="7" class="frost-bar"><title>${this._escapeText(`Modelltemperatur am Stundenende ${localTime(point.end)} ${timeZone}: ${point.temperature.toFixed(1)} °C`)}</title></rect>`
+    ).join("");
+    const actualThrough = this._time(actualPayload.through_utc || actualPayload.range_end_utc)
+      ?? (actual.length ? Math.max(...actual.map(point => point.end)) : null);
+    const marker = (time, name, className, anchor = "middle", labelY = top - 10) => time != null && time >= startTime && time <= endTime
+      ? `<line x1="${x(time)}" y1="${top}" x2="${x(time)}" y2="${height-bottom}" class="marker ${className}"/><text x="${x(time)}" y="${labelY}" class="marker-label ${className}" text-anchor="${anchor}">${name}</text>` : "";
     const probabilities = (attributes.forecast_probability_6h || []).filter(point => {
       const blockStart = this._time(point.block_start);
       return point.probability != null && blockStart != null
-        && blockStart >= start.getTime() && blockStart < end.getTime();
+        && blockStart >= startTime && blockStart < endTime;
     }).map(point => {
       const label = `${Math.round(Number(point.probability) * 100)} %`;
-      return `<text x="${x(this._time(point.block_start))}" y="${height - 12}" class="probability" text-anchor="middle"><title>${this._escapeText(point.local_start_hour + "–" + ((point.local_start_hour + 6) % 24) + " Uhr, Ereignis ≥ 0,5 mm")}</title>${label}</text>`;
+      return `<text x="${x(this._time(point.block_start))}" y="${height - 8}" class="probability" text-anchor="middle"><title>${this._escapeText(point.local_start_hour + "–" + ((point.local_start_hour + 6) % 24) + ` Uhr ${timeZone}, Ereignis ≥ 0,5 mm`)}</title>${label}</text>`;
     }).join("");
     const comparisonStart = comparisons.length ? new Date(Math.min(...comparisons.flatMap(item => item.points.map(point => point.time)))) : start;
     const comparisonEnd = comparisons.length ? new Date(Math.max(...comparisons.flatMap(item => item.points.map(point => point.end)))) : end;
-    return `<svg viewBox="0 0 ${width} ${height}" role="img" aria-label="Niederschlag heute: Prognose als Stundenbalken, IST als Linie">
-      ${grid}${bars}<path d="${actualPath}" class="actual"/><line x1="${x(now.getTime())}" y1="${top}" x2="${x(now.getTime())}" y2="${height-bottom}" class="now"/>${probabilities}
-      <text x="${left}" y="${height-10}" class="date">00 Uhr</text><text x="${width-right}" y="${height-10}" text-anchor="end" class="date">24 Uhr</text>
-    </svg>${this._comparisonChart(comparisons, comparisonStart, comparisonEnd)}`;
+    return `<svg viewBox="0 0 ${width} ${height}" role="img" aria-label="Niederschlag heute in ${this._escapeText(timeZone)}: Prognose als Stundenintervalle, IST als stufiger lokaler Regen">
+      ${grid}${bars}${actualSteps}${frost}
+      ${marker(actualThrough, "IST bis", "actual-through", "end", top - 14)}${marker(now.getTime(), "Jetzt", "now", "start", top - 4)}${marker(endTime, "Tagesende", "day-end", "end", top - 14)}${probabilities}
+      <text x="${left}" y="${height-8}" class="date">${this._escapeText(`${localTime(startTime)} · ${timeZone}`)}</text><text x="${width-right}" y="${height-8}" text-anchor="end" class="date">${this._escapeText(`Tagesende ${localTime(endTime)} · ${timeZone}`)}</text>
+    </svg>${this._comparisonChart(comparisons, comparisonStart, comparisonEnd, timeZone)}`;
   }
 
-  _comparisonChart(comparisons, start, end) {
+  _comparisonChart(comparisons, start, end, timeZone = "UTC") {
     const items = comparisons.map(item => ({ ...item, points: item.points.filter(point => point.time >= start.getTime() && point.time < end.getTime()) })).filter(item => item.points.length);
     if (!items.length) return "";
     const width = 760, height = 142, left = 48, right = 18, top = 22, bottom = 28;
@@ -213,11 +243,24 @@ class NhzPrecipitationChart extends HTMLElement {
       const center = x(point.time) + intervalWidth * (itemIndex + .5) / items.length;
       const spread = point.p10 != null && point.p90 != null ? ` · P10–P90 ${point.p10.toFixed(1)}–${point.p90.toFixed(1)} mm` : "";
       const probability = point.probability != null ? ` · ≥0,5 mm ${Math.round(point.probability * 100)} %` : "";
-      return `<rect x="${center - barWidth / 2}" y="${y(point.value)}" width="${barWidth}" height="${Math.max(1, y(0) - y(point.value))}" fill="${item.color}" class="comparison-bar"><title>${this._escapeText(item.label)}: ${point.value.toFixed(1)} mm, 6 h${spread}${probability}</title></rect>`;
+      return `<rect x="${center - barWidth / 2}" y="${y(point.value)}" width="${barWidth}" height="${Math.max(1, y(0) - y(point.value))}" fill="${item.color}" class="comparison-bar"><title>${this._escapeText(item.label)}: ${point.value.toFixed(1)} mm, 6 h${spread}${probability} · ${timeZone}</title></rect>`;
     })).join("");
+    const dayBoundaries = [];
+    let dateKey = this._shiftDate(this._localDateKey(start, timeZone), 1);
+    for (let guard = 0; guard < 10; guard += 1) {
+      const boundary = this._localTime(dateKey, timeZone, 0);
+      if (boundary >= end) break;
+      if (boundary > start) {
+        const text = new Intl.DateTimeFormat("de-DE", {
+          timeZone, weekday: "short", day: "2-digit", month: "2-digit",
+        }).format(boundary);
+        dayBoundaries.push(`<line x1="${x(boundary)}" y1="${top}" x2="${x(boundary)}" y2="${height-bottom}" class="day-boundary"/><text x="${x(boundary) + 4}" y="${top + 10}" class="day-boundary-label">${this._escapeText(text)}</text>`);
+      }
+      dateKey = this._shiftDate(dateKey, 1);
+    }
     const labels = items.map(item => `<span><i class="comparison-key" style="background:${item.color}"></i>${this._escapeText(item.label)}</span>`).join("");
-    const label = value => new Intl.DateTimeFormat("de-DE", { weekday: "short", hour: "2-digit", minute: "2-digit" }).format(value);
-    return `<div class="comparison-panel"><div class="comparison-title">6‑Stunden-Modellvergleich · 0–72 h · Intervallsumme</div><svg viewBox="0 0 ${width} ${height}" role="img" aria-label="Sechs-Stunden-Niederschlagsvergleich">${grid}${bars}<text x="${left}" y="${height-8}" class="date">${label(start)}</text><text x="${width-right}" y="${height-8}" text-anchor="end" class="date">${label(end)}</text></svg><div class="comparison-legend">${labels}</div></div>`;
+    const label = value => new Intl.DateTimeFormat("de-DE", { timeZone, weekday: "short", hour: "2-digit", minute: "2-digit" }).format(value);
+    return `<div class="comparison-panel"><div class="comparison-title">6‑Stunden-Modellvergleich · 0–72 h · Intervallsumme</div><svg viewBox="0 0 ${width} ${height}" role="img" aria-label="Sechs-Stunden-Niederschlagsvergleich">${grid}${dayBoundaries.join("")}${bars}<text x="${left}" y="${height-8}" class="date">${label(start)}</text><text x="${width-right}" y="${height-8}" text-anchor="end" class="date">${label(end)}</text></svg><div class="comparison-legend">${labels}</div></div>`;
   }
 
   _comparisonForecasts(attributes) {
@@ -495,8 +538,8 @@ class NhzPrecipitationChart extends HTMLElement {
       .totals{display:flex;justify-content:space-between;gap:18px;margin:4px 4% 2px}.totals div{display:flex;flex-direction:column}.totals div:last-child{text-align:right}.totals strong{font-size:30px}.totals span{color:var(--secondary-text-color);font-size:13px}
       svg{width:100%;display:block;overflow:visible}.grid{stroke:var(--divider-color);stroke-width:1}.axis,.date,.month{fill:var(--secondary-text-color);font-size:12px;font-weight:600}
       .actual{fill:none;stroke:#25C7F4;stroke-width:6;stroke-linejoin:round;stroke-linecap:round}.expected{fill:none;stroke:#8D93A6;stroke-width:5;stroke-dasharray:12 10;stroke-linecap:round}.expected-band{fill:rgba(128,203,196,.28);stroke:none}.comparison-panel{margin-top:5px;border-top:1px solid var(--divider-color);padding-top:7px}.comparison-title{font-size:13px;font-weight:650;color:var(--secondary-text-color);margin:0 0 2px 48px}.comparison-bar{opacity:.82}.comparison-legend{display:flex;gap:18px;justify-content:center;flex-wrap:wrap;color:var(--secondary-text-color);font-size:12px}.comparison-legend span{display:flex;align-items:center;gap:6px}
-      .actual-dot{fill:#25C7F4;stroke:var(--card-background-color);stroke-width:3}.expected-dot{fill:#8D93A6;stroke:var(--card-background-color);stroke-width:3}.forecast-bar{fill:#25C7F4;opacity:.78}.now{stroke:#00A6D6;stroke-width:2;stroke-dasharray:5 4}.probability{fill:var(--secondary-text-color);font-size:11px}
-      .legend{display:flex;gap:24px;justify-content:center;flex-wrap:wrap;color:var(--secondary-text-color);font-size:14px}.legend span,.monthly-legend span{display:flex;align-items:center;gap:8px}.legend i,.monthly-legend i{width:12px;height:12px;border-radius:50%}.actual-key{background:#25C7F4}.expected-key{background:#8D93A6}.forecast-key{background:#25C7F4;border-radius:2px!important}.comparison-key{border-radius:0!important}.planning{display:flex;gap:12px;flex-wrap:wrap;justify-content:center;margin-top:10px;color:var(--secondary-text-color);font-size:13px}.planning strong{color:var(--primary-text-color)}
+      .actual-dot{fill:#25C7F4;stroke:var(--card-background-color);stroke-width:3}.expected-dot{fill:#8D93A6;stroke:var(--card-background-color);stroke-width:3}.forecast-bar{fill:#25C7F4;opacity:.78}.forecast-bar.historical{opacity:.28}.frost-bar{fill:#5C8DFF;opacity:.9}.marker{stroke-width:2}.marker.actual-through{stroke:#25C7F4}.marker.now{stroke:#00A6D6;stroke-dasharray:5 4}.marker.day-end{stroke:var(--secondary-text-color);stroke-dasharray:2 3}.marker-label{fill:var(--secondary-text-color);font-size:10px;font-weight:650}.marker-label.actual-through{fill:#25C7F4}.marker-label.now{fill:#00A6D6}.day-boundary{stroke:var(--secondary-text-color);stroke-width:1;stroke-dasharray:3 4;opacity:.65}.day-boundary-label{fill:var(--secondary-text-color);font-size:9px;font-weight:650}.probability{fill:var(--secondary-text-color);font-size:11px}
+      .legend{display:flex;gap:24px;justify-content:center;flex-wrap:wrap;color:var(--secondary-text-color);font-size:14px}.legend span,.monthly-legend span{display:flex;align-items:center;gap:8px}.legend i,.monthly-legend i{width:12px;height:12px;border-radius:50%}.actual-key{background:#25C7F4}.expected-key{background:#8D93A6}.forecast-key{background:#25C7F4;border-radius:2px!important}.historical-key{opacity:.28}.frost-key{background:#5C8DFF;border-radius:2px!important}.comparison-key{border-radius:0!important}.planning{display:flex;gap:12px;flex-wrap:wrap;justify-content:center;margin-top:10px;color:var(--secondary-text-color);font-size:13px}.planning strong{color:var(--primary-text-color)}
       .monthly h2{margin-bottom:10px}.monthly-legend{display:flex;gap:18px;flex-wrap:wrap;color:var(--secondary-text-color);font-size:13px;margin:0 0 7px}.band-key{background:#80CBC4;border-radius:3px!important;width:18px!important}.mean-key{background:#fff;border:1px solid #52606D}.month-list{display:grid;gap:13px}.month-row{display:grid;gap:5px}.month-header{display:flex;align-items:baseline;justify-content:space-between;gap:12px;min-width:0}.month-name{font-weight:650;text-transform:capitalize;min-width:0}.month-name small,.month-flags,.provenance,.rolling small{color:var(--secondary-text-color);font-size:12px;font-weight:400}.month-flags{text-align:right}.scale{display:flex;justify-content:space-between;gap:12px;color:var(--secondary-text-color);font-size:11px;margin-bottom:4px}.track{height:14px;position:relative;background:rgba(82,126,151,.20);border:1px solid rgba(128,203,196,.25);border-radius:8px}.track .band{position:absolute;top:1px;height:10px;border-radius:7px;background:linear-gradient(90deg,#548a94,#80CBC4)}.track .mean{position:absolute;top:-3px;width:3px;height:20px;background:#fff;box-shadow:0 0 0 1px #52606D;border-radius:2px;transform:translateX(-50%)}.track .actual{position:absolute;top:-3px;width:18px;height:18px;border-radius:50%;background:#25C7F4;border:3px solid var(--card-background-color);transform:translateX(-50%)}.track .actual.off-band{background:#FFB300;box-shadow:0 0 0 2px #7A4A00}.rolling{display:grid;grid-template-columns:1fr auto;gap:0 12px;align-items:baseline;border:1px solid var(--divider-color);border-radius:9px;padding:9px 11px;margin-bottom:12px}.rolling strong{font-size:20px}.rolling small{grid-column:1 / -1}.provenance{margin-top:14px}
       @media(max-width:600px){.difference{font-size:23px}.totals strong{font-size:25px}.content{padding:16px 12px}.axis{font-size:11px}.month-header{align-items:flex-start;flex-direction:column;gap:1px}.month-flags{text-align:left}.monthly-legend{gap:10px}}`;
   }
@@ -582,9 +625,10 @@ class NhzPrecipitationChart extends HTMLElement {
     const attributes = profile.attributes || {};
     const stale = attributes.forecast_stale || attributes.forecast_availability === "unavailable";
     const model = attributes.forecast_model ? ` · ${attributes.forecast_model}` : "";
+    const timeZone = attributes.site_timezone || attributes.timezone || graph.site_timezone || "UTC";
     const comparisons = this._comparisonForecasts(attributes);
     const comparisonLegend = comparisons.map(item => `<span><i class="comparison-key" style="background:${item.color}"></i>${this._escapeText(item.label)}</span>`).join("");
-    this.shadowRoot.innerHTML = `<ha-card><div class="content"><h2>${this._escapeText(graph.title)} – ${this._escapeText(graph.explanation)}</h2><div class="subtitle">Stundenprognose · ICON${this._escapeText(model)}${stale ? " · Prognose veraltet" : ""}</div>${this._todayForecastChart(graph, profile, now)}<div class="legend"><span><i class="forecast-key"></i>ICON Stundenmenge</span>${comparisonLegend}<span><i class="actual-key"></i>IST</span><span>Wahrscheinlichkeit: Ereignis ≥ 0,5 mm je 6 h</span></div>${this._planningSummary(attributes)}</div></ha-card><style>${this._styles()}</style>`;
+    this.shadowRoot.innerHTML = `<ha-card><div class="content"><h2>${this._escapeText(graph.title)} – ${this._escapeText(graph.explanation)}</h2><div class="subtitle">Stundenintervalle · ${this._escapeText(timeZone)} · ICON${this._escapeText(model)}${stale ? " · Prognose veraltet" : ""}</div>${this._todayForecastChart(graph, profile, now)}<div class="legend"><span><i class="forecast-key"></i>ICON Stundenmenge</span><span><i class="forecast-key historical-key"></i>vergangene Prognose (abgeschwächt)</span>${comparisonLegend}<span><i class="actual-key"></i>IST: lokaler Regen</span><span><i class="frost-key"></i>Modelltemperatur am Stundenende ≤ 0 °C</span><span>Wahrscheinlichkeit: Ereignis ≥ 0,5 mm je 6 h</span></div>${this._planningSummary(attributes)}</div></ha-card><style>${this._styles()}</style>`;
   }
 
   _render(graph, actual, expected, chart, hasBand = false) {
@@ -610,11 +654,17 @@ class NhzClimateRangeCard extends HTMLElement {
     }
     this._config = config;
     this._range = config.default_range || "today";
+    this._actualSeriesCache = new Map();
     this._render();
   }
 
   set hass(hass) {
+    const firstAssignment = !this._hass;
     this._hass = hass;
+    if (firstAssignment) {
+      this._render();
+      return;
+    }
     for (const card of this._cards || []) card.hass = hass;
   }
 
@@ -663,38 +713,160 @@ class NhzClimateRangeCard extends HTMLElement {
     return series;
   }
 
-  _dailySeries(graph) {
+  _timestamp(value) {
+    if (value == null || value === "") return null;
+    if (typeof value === "number") return value < 100000000000 ? value * 1000 : value;
+    const parsed = new Date(value).getTime();
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+
+  _finite(value) {
+    if (value == null || value === "" || typeof value === "boolean") return null;
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+
+  _referenceAggregation(graph, weekly, rows = []) {
+    if (graph.circular) return weekly ? "seven_day_circular_mean" : "daily_circular_mean";
+    if (graph.aggregate_statistic === "change") return weekly ? "seven_day_sum" : "daily_sum";
+    const reference = (Array.isArray(rows) ? rows : [])
+      .find(row => row?.reference)?.reference || {};
+    if (weekly && reference.seven_day_sum) return "seven_day_sum";
+    if (!weekly && reference.daily_sum) return "daily_sum";
+    if (weekly && reference.seven_day_circular_mean) return "seven_day_circular_mean";
+    if (!weekly && reference.daily_circular_mean) return "daily_circular_mean";
+    return weekly ? "seven_day_mean" : "daily_mean";
+  }
+
+  _aggregationLabel(aggregation) {
+    return {
+      daily_mean: "Tagesmittel",
+      daily_sum: "Tagessumme",
+      daily_circular_mean: "zirkuläres Tagesmittel",
+      seven_day_mean: "rollierendes 7-Tage-Mittel",
+      seven_day_sum: "rollierende 7-Tage-Summe",
+      seven_day_circular_mean: "rollierendes zirkuläres 7-Tage-Mittel",
+    }[aggregation] || aggregation;
+  }
+
+  _selectedReferenceRows(rows, weekly) {
+    const valid = (Array.isArray(rows) ? rows : []).filter(row => row?.local_start && row?.local_end);
+    if (!weekly) return valid;
+    const selected = [];
+    for (let index = valid.length - 1; index >= 0; index -= 7) selected.unshift(valid[index]);
+    return selected;
+  }
+
+  async _matchedActualSeries(graph) {
+    if (!this._hass || this._range === "today" || this._displayMode(graph) !== "general") return [];
+    const profile = this._hass.states?.[graph.profile_entity];
+    const source = this._hass.states?.[graph.aggregate_source_entity || graph.source_entity];
+    if (!profile || !source) return [];
+    const weekly = ["90d", "365d"].includes(this._range);
+    const attributes = profile.attributes || {};
+    const rows = attributes[weekly ? "seven_day_normal" : "daily_normal"];
+    const windowDays = Number(attributes[weekly ? "seven_day_window_days" : "daily_window_days"]);
+    const semantics = attributes[weekly ? "seven_day_window_semantics" : "daily_window_semantics"];
+    const expectedSemantics = weekly
+      ? "rolling_7_local_calendar_days_ending_on_valid_on" : "local_calendar_day";
+    if (windowDays !== (weekly ? 7 : 1) || semantics !== expectedSemantics) return [];
+    const selected = this._selectedReferenceRows(rows, weekly);
+    if (!selected.length) return [];
+    const first = this._timestamp(selected[0].local_start);
+    const last = this._timestamp(selected.at(-1).local_end);
+    if (first == null || last == null || last <= first) return [];
+    const aggregation = this._referenceAggregation(graph, weekly, selected);
+    const statistic = aggregation.endsWith("_sum") ? "change" : "mean";
+    const entityId = graph.aggregate_source_entity || graph.source_entity;
+    const factor = Number.isFinite(Number(graph.source_factor)) ? Number(graph.source_factor) : 1;
+    const cacheKey = [entityId, this._range, statistic, first, last, factor, graph.circular === true].join("|");
+    if (!this._actualSeriesCache.has(cacheKey)) {
+      this._actualSeriesCache.set(cacheKey, (async () => {
+        try {
+          const response = await this._hass.callWS({
+            type: "recorder/statistics_during_period",
+            start_time: new Date(first).toISOString(),
+            end_time: new Date(last).toISOString(),
+            statistic_ids: [entityId],
+            period: "hour",
+            types: [statistic],
+            units: {},
+          });
+          const byStart = new Map();
+          const ambiguousStarts = new Set();
+          for (const row of response?.[entityId] || []) {
+            const start = this._timestamp(row.start);
+            const value = this._finite(row[statistic]);
+            if (start == null || value == null) continue;
+            if (byStart.has(start)) {
+              ambiguousStarts.add(start);
+              byStart.delete(start);
+              continue;
+            }
+            if (!ambiguousStarts.has(start)) byStart.set(start, value);
+          }
+          const now = Date.now();
+          return selected.flatMap(row => {
+            const start = this._timestamp(row.local_start), end = this._timestamp(row.local_end);
+            if (start == null || end == null || end > now || end <= start) return [];
+            const values = [];
+            for (let time = start; time < end; time += 3600000) {
+              if (!byStart.has(time)) return [];
+              values.push(byStart.get(time));
+            }
+            if (!values.length) return [];
+            let value;
+            if (graph.circular) {
+              const radians = values.map(item => item * Math.PI / 180);
+              const angle = Math.atan2(
+                radians.reduce((sum, item) => sum + Math.sin(item), 0),
+                radians.reduce((sum, item) => sum + Math.cos(item), 0),
+              ) * 180 / Math.PI;
+              value = (angle + 360) % 360;
+            } else if (statistic === "change") {
+              value = values.reduce((sum, item) => sum + item, 0);
+            } else {
+              value = values.reduce((sum, item) => sum + item, 0) / values.length;
+            }
+            return [[end, value * factor]];
+          });
+        } catch (_error) {
+          return [];
+        }
+      })());
+    }
+    return this._actualSeriesCache.get(cacheKey);
+  }
+
+  _dailySeries(graph, actualPoints = []) {
     const entity = graph.profile_entity;
     const weekly = ['90d', '365d'].includes(this._range);
-    const climate = (field, collection) => weekly
-      ? `const rows=(entity.attributes.${collection.replace("daily_", "seven_day_")} || []).filter(p => p.${field} != null); const result=[]; for(let index=rows.length-1; index>=0; index-=7){const p=rows[index]; result.unshift([new Date(p.valid_on + 'T12:00:00').getTime(),Number(p.${field})]);} return result;`
-      : `return (entity.attributes.${collection} || []).map(p => [new Date(p.valid_on + 'T12:00:00').getTime(), p.${field} == null ? null : Number(p.${field})]);`;
-    const suffix = weekly ? " (echtes 7-Tage-Perzentil)" : "";
+    const sourceRows = this._hass?.states?.[entity]?.attributes?.[weekly ? "seven_day_normal" : "daily_normal"] || [];
+    const aggregation = this._referenceAggregation(graph, weekly, sourceRows);
+    const aggregationLabel = this._aggregationLabel(aggregation);
+    const climate = (field, collection) => `const source=entity.attributes.${weekly ? collection.replace("daily_", "seven_day_") : collection} || []; const rows=${weekly ? "(()=>{const selected=[];for(let index=source.length-1;index>=0;index-=7)selected.unshift(source[index]);return selected;})()" : "source"}; return rows.flatMap(p=>{const d=p.reference?.${aggregation}; const t=new Date(p.local_end).getTime(); const v=d?.${field}; return Number.isFinite(t)&&v!=null&&Number.isFinite(Number(v))?[[t,Number(v)]]:[];});`;
+    const suffix = weekly ? " · rollierende 7 lokale Tage" : " · lokaler Kalendertag";
+    const center = graph.circular ? "mean" : "median";
     const series = [];
     if (!graph.circular) {
       series.push(
-        { entity, name: `ERA5 P90${suffix}`, type: "line", color: "#80CBC4", stroke_width: 2, stroke_dash: 3, data_generator: climate("p90", "daily_normal"), show: { legend_value: false } },
-        { entity, name: `ERA5 P10${suffix}`, type: "line", color: "#80CBC4", stroke_width: 2, stroke_dash: 3, data_generator: climate("p10", "daily_normal"), show: { legend_value: false } }
+        { entity, name: `ERA5 P90 ${aggregationLabel}${suffix}`, type: "line", color: "#80CBC4", stroke_width: 2, stroke_dash: 3, data_generator: climate("p90", "daily_normal"), show: { legend_value: false } },
+        { entity, name: `ERA5 P10 ${aggregationLabel}${suffix}`, type: "line", color: "#80CBC4", stroke_width: 2, stroke_dash: 3, data_generator: climate("p10", "daily_normal"), show: { legend_value: false } }
       );
     }
     series.push(
-      { entity, name: `${graph.circular ? "ERA5 Richtung 1970–2025" : "ERA5 P50 1970–2025"}${suffix}`, type: "line", color: "#00897B", stroke_width: 3, data_generator: climate("median", "daily_normal"), show: { legend_value: false } },
-      { entity, name: `${graph.circular ? "ERA5 Richtung ab 1950" : "ERA5 P50 ab 1950"}${suffix}`, type: "line", color: "#7E57C2", stroke_width: 2, stroke_dash: 5, data_generator: climate("median", "daily_all"), show: { legend_value: false } }
+      { entity, name: `${graph.circular ? "ERA5 Richtung 1970–2025" : `ERA5 P50 ${aggregationLabel} 1970–2025`}${suffix}`, type: "line", color: "#00897B", stroke_width: 3, data_generator: climate(center, "daily_normal"), show: { legend_value: false } },
+      { entity, name: `${graph.circular ? "ERA5 Richtung ab 1950" : `ERA5 P50 ${aggregationLabel} ab 1950`}${suffix}`, type: "line", color: "#7E57C2", stroke_width: 2, stroke_dash: 5, data_generator: climate(center, "daily_all"), show: { legend_value: false } }
     );
-    if (!['90d', '365d'].includes(this._range)) {
+    if (actualPoints.length) {
+      const observedName = graph.circular
+        ? `IST zirkuläres ${weekly ? "7-Tage-" : "Tages"}mittel`
+        : aggregation.endsWith("_sum")
+          ? `IST ${weekly ? "rollierende 7-Tage-Summe" : "Tagessumme"}`
+          : `IST ${weekly ? "rollierendes 7-Tage-Mittel" : "Tagesmittel"}`;
       series.push(
-        { entity: graph.source_entity, name: "Ist Minimum", color: "#29B6F6", stroke_width: 2, statistics: { type: "min", period: "day", align: "middle" }, ...(graph.source_factor ? { transform: `return x * ${Number(graph.source_factor)};` } : {}), show: { legend_value: false } },
-        { entity: graph.source_entity, name: "Ist Mittel", color: "#0277BD", stroke_width: 4, statistics: { type: "mean", period: "day", align: "middle" }, ...(graph.source_factor ? { transform: `return x * ${Number(graph.source_factor)};` } : {}), show: { legend_value: false } },
-        { entity: graph.source_entity, name: "Ist Maximum", color: "#F4511E", stroke_width: 2, statistics: { type: "max", period: "day", align: "middle" }, ...(graph.source_factor ? { transform: `return x * ${Number(graph.source_factor)};` } : {}), show: { legend_value: false } }
-      );
-    } else {
-      series.push(
-        { entity: graph.aggregate_source_entity || graph.source_entity,
-          name: graph.aggregate_statistic === "change" ? "Ist 7-Tage-Summe" : "Ist 7-Tage-Mittel",
-          color: "#0277BD", stroke_width: 4,
-          statistics: { type: graph.aggregate_statistic || "mean", period: "week", align: "middle" },
-          ...(graph.source_factor ? { transform: `return x * ${Number(graph.source_factor)};` } : {}),
-          show: { legend_value: false } }
+        { entity: graph.aggregate_source_entity || graph.source_entity, name: observedName, color: "#0277BD", stroke_width: 4,
+          data_generator: `return ${JSON.stringify(actualPoints)};`, show: { legend_value: false } }
       );
     }
     return series;
@@ -718,7 +890,7 @@ class NhzClimateRangeCard extends HTMLElement {
       ? "cumulative_year" : "general";
   }
 
-  _chart(graph) {
+  _chart(graph, actualPoints = []) {
     const mode = this._displayMode(graph);
     if (mode !== "general" && this._range === "today" && graph.forecast) {
       return { type: "custom:nhz-precipitation-chart", graph, range: this._range, forecast_today: true };
@@ -749,7 +921,7 @@ class NhzClimateRangeCard extends HTMLElement {
         xaxis: { labels: { datetimeUTC: false } }, grid: { borderColor: "rgba(127,127,127,0.20)" },
         tooltip: { shared: true }
       },
-      series: today ? this._todaySeries(graph) : this._dailySeries(graph)
+      series: today ? this._todaySeries(graph) : this._dailySeries(graph, actualPoints)
     };
     if (graph.circular) config.yaxis = [{ min: 0, max: 360, decimals: 0 }];
     return config;
@@ -772,8 +944,12 @@ class NhzClimateRangeCard extends HTMLElement {
     this.replaceChildren(root);
     const helpers = await window.loadCardHelpers();
     if (this._generation !== generation) return;
-    this._cards = this._config.graphs.map((graph) => {
-      const card = helpers.createCardElement(this._chart(graph));
+    const actualSeries = await Promise.all(
+      this._config.graphs.map(graph => this._matchedActualSeries(graph))
+    );
+    if (this._generation !== generation) return;
+    this._cards = this._config.graphs.map((graph, index) => {
+      const card = helpers.createCardElement(this._chart(graph, actualSeries[index]));
       if (this._hass) card.hass = this._hass;
       graphRoot.appendChild(card);
       return card;
@@ -1625,7 +1801,7 @@ if (!window.customCards.some(card => card.type === "nhz-climate-range-card")) {
     type: "nhz-climate-range-card",
     name: "NHZ Climate Range Card",
     description: "Gemeinsame Zeitraumwahl für NHZ-Klimavergleiche",
-    version: "0.14.2",
+    version: "0.15.0",
   });
 }
 if (!window.customCards.some(card => card.type === "nhz-climate-ventilation-card")) {
@@ -1633,7 +1809,7 @@ if (!window.customCards.some(card => card.type === "nhz-climate-ventilation-card
     type: "nhz-climate-ventilation-card",
     name: "NHZ Climate Ventilation Card",
     description: "Klickbare Lüftungsbewertung je Raum mit Stabilisierung",
-    version: "0.14.2",
+    version: "0.15.0",
   });
 }
 if (!window.customCards.some(card => card.type === "nhz-climate-dry-window-card")) {
@@ -1641,6 +1817,6 @@ if (!window.customCards.some(card => card.type === "nhz-climate-dry-window-card"
     type: "nhz-climate-dry-window-card",
     name: "NHZ Climate Dry Window Card",
     description: "Getrennte IFS- und EC46-Trockenfenster für die Einsatzplanung",
-    version: "0.14.2",
+    version: "0.15.0",
   });
 }

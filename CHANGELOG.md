@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.15.0 - 2026-12-08
+
+- Align the precipitation day timeline to the declared preceding forecast
+  intervals and local Recorder start intervals, including the local-day final
+  hour and DST 23/25-hour days.
+- Label the site timezone, separate “IST bis”, “Jetzt” and “Tagesende”, keep
+  elapsed forecasts visible but muted, and render local rain as a stepped IST
+  series.
+- Move the <=0 °C forecast-temperature notice into a separate model-temperature
+  band rather than the precipitation axis.
+- Compare the Recorder IST value with P10, P50 and P90 of the same aggregation:
+  local-calendar daily mean for 7/30 days and non-overlapping samples of the
+  rolling seven-local-day mean for 90/365 days.
+- Calculate the IST windows from complete hourly Recorder statistics. Missing
+  or duplicate hours suppress only that point instead of silently changing the
+  represented period; DST 23/25-hour local days remain valid.
+
 ## 0.14.2
 
 - Avoid rebuilding the dry-window card for unrelated Home Assistant state
