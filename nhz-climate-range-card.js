@@ -692,20 +692,20 @@ class NhzClimateRangeCard extends HTMLElement {
     const series = [];
     if (!graph.circular) {
       series.push(
-        { entity, name: "ERA5 P90", type: "line", color: "#80CBC4", stroke_width: 2, stroke_dash: 3, data_generator: normal("p90"), show: { legend_value: false } },
-        { entity, name: "ERA5 P10", type: "line", color: "#80CBC4", stroke_width: 2, stroke_dash: 3, data_generator: normal("p10"), show: { legend_value: false } }
+        { entity, name: "P90", type: "line", color: "#80CBC4", stroke_width: 2, stroke_dash: 3, data_generator: normal("p90"), show: { legend_value: false } },
+        { entity, name: "P10", type: "line", color: "#80CBC4", stroke_width: 2, stroke_dash: 3, data_generator: normal("p10"), show: { legend_value: false } }
       );
     }
     series.push(
-      { entity, name: graph.circular ? "Zirkuläres Mittel 1970–2025" : "ERA5 P50 1970–2025", type: "line", color: "#00897B", stroke_width: 3, data_generator: normal(center), show: { legend_value: false } },
-      { entity, name: graph.circular ? "Zirkuläres Mittel ab 1950" : "ERA5 P50 ab 1950", type: "line", color: "#7E57C2", stroke_width: 2, stroke_dash: 5, data_generator: normal(center, "hourly_all"), show: { legend_value: false } },
-      { entity: graph.source_entity, name: "Ist heute", type: "line", color: "#039BE5", stroke_width: 4, extend_to: false,
+      { entity, name: graph.circular ? "Referenz · 1970–2025" : "P50 · 1970–2025", type: "line", color: "#00897B", stroke_width: 3, data_generator: normal(center), show: { legend_value: false } },
+      { entity, name: graph.circular ? "Referenz · ab 1950" : "P50 · ab 1950", type: "line", color: "#7E57C2", stroke_width: 2, stroke_dash: 5, data_generator: normal(center, "hourly_all"), show: { legend_value: false } },
+      { entity: graph.source_entity, name: "IST", type: "line", color: "#039BE5", stroke_width: 4, extend_to: false,
         ...(graph.source_factor ? { transform: `return x * ${Number(graph.source_factor)};` } : {}),
         show: { legend_value: false } }
     );
     if (graph.forecast) {
       series.push({
-        entity, name: "ICON Vorhersage", type: "line", color: "#FB8C00", stroke_width: 4,
+        entity, name: "ICON", type: "line", color: "#FB8C00", stroke_width: 4,
         data_generator: `const day=entity.attributes.profile_date; const field=entity.attributes.forecast_field; return (entity.attributes.hourly_forecast || []).filter(p => String(p.datetime).slice(0,10) === day && field && p[field] != null).map(p => [new Date(p.datetime).getTime(), Number(p[field])]);`,
         show: { legend_value: false }
       });
@@ -843,29 +843,22 @@ class NhzClimateRangeCard extends HTMLElement {
     const weekly = ['90d', '365d'].includes(this._range);
     const sourceRows = this._hass?.states?.[entity]?.attributes?.[weekly ? "seven_day_normal" : "daily_normal"] || [];
     const aggregation = this._referenceAggregation(graph, weekly, sourceRows);
-    const aggregationLabel = this._aggregationLabel(aggregation);
     const climate = (field, collection) => `const source=entity.attributes.${weekly ? collection.replace("daily_", "seven_day_") : collection} || []; const rows=${weekly ? "(()=>{const selected=[];for(let index=source.length-1;index>=0;index-=7)selected.unshift(source[index]);return selected;})()" : "source"}; return rows.flatMap(p=>{const d=p.reference?.${aggregation}; const t=new Date(p.local_end).getTime(); const v=d?.${field}; return Number.isFinite(t)&&v!=null&&Number.isFinite(Number(v))?[[t,Number(v)]]:[];});`;
-    const suffix = weekly ? " · rollierende 7 lokale Tage" : " · lokaler Kalendertag";
     const center = graph.circular ? "mean" : "median";
     const series = [];
     if (!graph.circular) {
       series.push(
-        { entity, name: `ERA5 P90 ${aggregationLabel}${suffix}`, type: "line", color: "#80CBC4", stroke_width: 2, stroke_dash: 3, data_generator: climate("p90", "daily_normal"), show: { legend_value: false } },
-        { entity, name: `ERA5 P10 ${aggregationLabel}${suffix}`, type: "line", color: "#80CBC4", stroke_width: 2, stroke_dash: 3, data_generator: climate("p10", "daily_normal"), show: { legend_value: false } }
+        { entity, name: "P90", type: "line", color: "#80CBC4", stroke_width: 2, stroke_dash: 3, data_generator: climate("p90", "daily_normal"), show: { legend_value: false } },
+        { entity, name: "P10", type: "line", color: "#80CBC4", stroke_width: 2, stroke_dash: 3, data_generator: climate("p10", "daily_normal"), show: { legend_value: false } }
       );
     }
     series.push(
-      { entity, name: `${graph.circular ? "ERA5 Richtung 1970–2025" : `ERA5 P50 ${aggregationLabel} 1970–2025`}${suffix}`, type: "line", color: "#00897B", stroke_width: 3, data_generator: climate(center, "daily_normal"), show: { legend_value: false } },
-      { entity, name: `${graph.circular ? "ERA5 Richtung ab 1950" : `ERA5 P50 ${aggregationLabel} ab 1950`}${suffix}`, type: "line", color: "#7E57C2", stroke_width: 2, stroke_dash: 5, data_generator: climate(center, "daily_all"), show: { legend_value: false } }
+      { entity, name: graph.circular ? "Referenz · 1970–2025" : "P50 · 1970–2025", type: "line", color: "#00897B", stroke_width: 3, data_generator: climate(center, "daily_normal"), show: { legend_value: false } },
+      { entity, name: graph.circular ? "Referenz · ab 1950" : "P50 · ab 1950", type: "line", color: "#7E57C2", stroke_width: 2, stroke_dash: 5, data_generator: climate(center, "daily_all"), show: { legend_value: false } }
     );
     if (actualPoints.length) {
-      const observedName = graph.circular
-        ? `IST zirkuläres ${weekly ? "7-Tage-" : "Tages"}mittel`
-        : aggregation.endsWith("_sum")
-          ? `IST ${weekly ? "rollierende 7-Tage-Summe" : "Tagessumme"}`
-          : `IST ${weekly ? "rollierendes 7-Tage-Mittel" : "Tagesmittel"}`;
       series.push(
-        { entity: graph.aggregate_source_entity || graph.source_entity, name: observedName, color: "#0277BD", stroke_width: 4,
+        { entity: graph.aggregate_source_entity || graph.source_entity, name: "IST", color: "#0277BD", stroke_width: 4,
           data_generator: `return ${JSON.stringify(actualPoints)};`, show: { legend_value: false } }
       );
     }
@@ -909,12 +902,19 @@ class NhzClimateRangeCard extends HTMLElement {
     }
     const today = this._range === "today";
     const spans = { "7d": "7d", "30d": "30d", "90d": "90d", "365d": "365d" };
+    const weekly = ["90d", "365d"].includes(this._range);
+    const profileRows = this._hass?.states?.[graph.profile_entity]?.attributes?.[
+      weekly ? "seven_day_normal" : "daily_normal"
+    ] || [];
+    const aggregation = today
+      ? (graph.circular ? "zirkuläre Stundenwerte" : "Stundenwerte")
+      : `${this._aggregationLabel(this._referenceAggregation(graph, weekly, profileRows))} · Ortszeit`;
     const config = {
       type: "custom:apexcharts-card",
       graph_span: today ? "24h" : spans[this._range],
       span: today ? { start: "day" } : { end: "day" },
       update_interval: "15min",
-      header: { show: true, title: `${graph.title} – ${graph.explanation}`, show_states: false },
+      header: { show: true, title: `${graph.title} – ${graph.explanation} · ${aggregation}`, show_states: false },
       now: { show: today, label: "Jetzt", color: "#00A6D6" },
       apex_config: {
         chart: { height: 330 }, stroke: { curve: "smooth" }, legend: { show: true },
@@ -1801,7 +1801,7 @@ if (!window.customCards.some(card => card.type === "nhz-climate-range-card")) {
     type: "nhz-climate-range-card",
     name: "NHZ Climate Range Card",
     description: "Gemeinsame Zeitraumwahl für NHZ-Klimavergleiche",
-    version: "0.15.0",
+    version: "0.15.1",
   });
 }
 if (!window.customCards.some(card => card.type === "nhz-climate-ventilation-card")) {
@@ -1809,7 +1809,7 @@ if (!window.customCards.some(card => card.type === "nhz-climate-ventilation-card
     type: "nhz-climate-ventilation-card",
     name: "NHZ Climate Ventilation Card",
     description: "Klickbare Lüftungsbewertung je Raum mit Stabilisierung",
-    version: "0.15.0",
+    version: "0.15.1",
   });
 }
 if (!window.customCards.some(card => card.type === "nhz-climate-dry-window-card")) {
@@ -1817,6 +1817,6 @@ if (!window.customCards.some(card => card.type === "nhz-climate-dry-window-card"
     type: "nhz-climate-dry-window-card",
     name: "NHZ Climate Dry Window Card",
     description: "Getrennte IFS- und EC46-Trockenfenster für die Einsatzplanung",
-    version: "0.15.0",
+    version: "0.15.1",
   });
 }

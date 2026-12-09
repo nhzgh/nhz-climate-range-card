@@ -58,7 +58,8 @@ test("matches climate quantiles and IST to the same local aggregation", async ()
   const series = card._dailySeries(graph, actual);
   assert.match(series[0].data_generator, /reference\?\.daily_mean/);
   assert.match(series[0].data_generator, /new Date\(p\.local_end\)/);
-  assert.match(series.at(-1).name, /IST Tagesmittel/);
+  assert.equal(series.at(-1).name, "IST");
+  assert.match(card._chart(graph, actual).header.title, /Tagesmittel · Ortszeit$/);
   assert.doesNotMatch(series.map(item => item.name).join(" "), /IST Minimum|IST Maximum/);
   assert.equal(card._referenceAggregation({}, false, [{ reference: { daily_sum: {} } }]), "daily_sum");
   assert.equal(card._referenceAggregation({}, true, [{ reference: { seven_day_sum: {} } }]), "seven_day_sum");

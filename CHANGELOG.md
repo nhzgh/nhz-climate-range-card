@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.15.1 - 2026-12-09
+
+- Compact the general climate-chart legends to P10/P90, P50 reference period,
+  IST and optional ICON. The matching aggregation and site-local time context
+  now appear once in the chart header instead of on every series.
+- Keep circular charts explicit as reference curves while retaining their
+  reference periods and the selected day/rolling-window meaning in the header.
+
 ## 0.15.0 - 2026-12-08
 
 - Align the precipitation day timeline to the declared preceding forecast
